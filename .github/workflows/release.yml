@@ -1,0 +1,51 @@
+name: Release
+
+# Se déclenche quand on pousse un tag de version : git tag v0.1.0 && git push --tags
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: cesi-portal-login-linux
+          - os: windows-latest
+            asset: cesi-portal-login-windows
+          - os: macos-latest
+            asset: cesi-portal-login-macos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+
+      - name: Build (Linux / Windows : un seul exécutable)
+        if: runner.os != 'macOS'
+        run: pyinstaller --noconfirm --onefile --windowed --name cesi-portal-login packaging/launcher.py
+
+      - name: Build (macOS : application .app)
+        if: runner.os == 'macOS'
+        run: pyinstaller --noconfirm --windowed --name cesi-portal-login packaging/launcher.py
+
+      - name: Archiver (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.asset }}.tar.gz -C dist cesi-portal-login
+      - name: Archiver (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path dist/cesi-portal-login.exe -DestinationPath ${{ matrix.asset }}.zip
+      - name: Archiver (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/cesi-portal-login.app ${{ matrix.asset }}.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}.*
