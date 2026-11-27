@@ -1,6 +1,6 @@
 # cesi-portal-login
 
-Connexion automatique et sécurisée au portail Wi-Fi du CESI (FortiGate `lan.viacesi.fr:1003`).
+Connexion automatique et sécurisée au portail du CESI (FortiGate) : `wifi.viacesi.fr` pour le Wi-Fi « CESI Hotspot », `lan.viacesi.fr` pour les prises réseau.
 
 Tu saisis ton identifiant et ton mot de passe **une seule fois**. Ensuite, à chaque ouverture de session, l'appli démarre dans la barre des tâches, détecte le portail et t'authentifie toute seule. Plus besoin d'ouvrir le navigateur.
 
@@ -19,8 +19,8 @@ Aucun droit administrateur n'est nécessaire.
 | Mot de passe lu sur le disque | Il n'est **jamais** écrit dans un fichier ni dans le code. Il va dans le coffre chiffré de l'OS. Si aucun coffre sûr n'existe, l'appli refuse de l'enregistrer. |
 | Interception sur le Wi-Fi (faux point d'accès, ARP spoofing) | Le mot de passe part **uniquement en HTTPS avec certificat vérifié**. Si le portail est auto-signé, son empreinte SHA-256 est épinglée. Un certificat différent fait couper la connexion **avant** l'envoi du moindre octet. L'ancien script faisait `curl -k`, qui désactive cette vérification. |
 | Fausse redirection injectée dans la sonde HTTP | On ne garde de la réponse HTTP que le jeton `magic` (hexadécimal, validé). L'adresse du portail vient de la config, jamais de la réponse. |
-| Formulaire qui renvoie le mot de passe ailleurs | Toute action de formulaire hors de `https://lan.viacesi.fr:1003` fait tout avorter. |
-| Portail d'un autre réseau (gare, hôtel…) | L'appli n'agit que si la redirection pointe vers le portail CESI configuré. |
+| Formulaire qui renvoie le mot de passe ailleurs | Toute action de formulaire hors du portail détecté (en HTTPS) fait tout avorter. |
+| Portail d'un autre réseau (gare, hôtel…) | L'appli n'agit que si la redirection pointe vers un hôte de la liste `portal_hosts` (`lan.viacesi.fr`, `wifi.viacesi.fr`), en HTTPS. |
 | Mot de passe visible dans `ps` / les logs | Pas de processus `curl` avec arguments, et le mot de passe n'est jamais journalisé. |
 | Verrouillage du compte | Si le mot de passe est refusé, l'appli **arrête** de réessayer jusqu'à ce que tu le corriges. |
 
@@ -55,7 +55,7 @@ cd cesi-portal-login
 python3 -m venv .venv
 source .venv/bin/activate          # Windows : .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest -q                          # 24 tests
+pytest -q                          # 28 tests
 ruff check src tests
 python -m cesi_portal              # lancer l'appli
 ```
@@ -78,7 +78,7 @@ Publier une version : `git tag v0.1.0 && git push --tags`. La CI construit les t
 
 ### Config avancée
 
-Le fichier `config.json` (dans le dossier de config de l'OS) contient `portal_url`, `probe_url` (doit être un endpoint qui répond **204**), `check_interval_s` et `pinned_sha256`. Il ne contient jamais le mot de passe.
+Le fichier `config.json` (dans le dossier de config de l'OS) contient `portal_hosts` (hôtes de portail autorisés), `pins` (empreintes épinglées par portail), `probe_url` (doit être un endpoint qui répond **204**), `check_interval_s`. Il ne contient jamais le mot de passe.
 
 ## Limites connues
 

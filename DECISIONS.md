@@ -57,7 +57,7 @@ Format court : contexte, décision, conséquences. Une entrée par vrai arbitrag
 
 **Contexte.** La détection du portail passe forcément par HTTP en clair, donc falsifiable.
 
-**Décision.** On n'en extrait que le jeton `magic`, avec la regex `[0-9a-f]{4,64}`. L'URL du portail vient toujours de la config. Si la redirection pointe vers un autre hôte que le portail configuré, on ne fait rien. Toute action de formulaire hors de `https://<portail>` fait avorter la connexion.
+**Décision.** On n'en extrait que le jeton `magic`, avec la regex `[0-9a-f]{4,64}`. L'URL du portail vient toujours de la config. Si la redirection pointe vers un autre hôte que le portail configuré, on ne fait rien. Toute action de formulaire hors de `https://<portail détecté>` fait avorter la connexion (voir aussi ADR-008).
 
 **Conséquences.** Un attaquant peut au pire nous empêcher de nous connecter. Il ne peut pas détourner les identifiants.
 
@@ -78,3 +78,13 @@ Format court : contexte, décision, conséquences. Une entrée par vrai arbitrag
 **Décision.** Si le portail réaffiche le formulaire de login après l'envoi des identifiants, l'appli se met en pause et prévient l'utilisateur. Elle ne réessaie pas toutes les 60 s.
 
 **Pourquoi.** Des essais répétés avec un mauvais mot de passe (par exemple après un changement de mot de passe CESI) peuvent verrouiller le compte côté annuaire.
+
+---
+
+## ADR-008 : liste blanche de portails plutôt qu'un portail unique
+
+**Contexte.** Premier test réel (27/11/2026) : sur le Wi-Fi « CESI Hotspot », le FortiGate redirige vers `wifi.viacesi.fr` et non vers `lan.viacesi.fr` (le portail des prises réseau, utilisé par le serveur). Le garde-fou de l'ADR-005 a donc refusé, à raison, un hôte qu'il ne connaissait pas.
+
+**Décision.** La config contient une liste `portal_hosts` (`lan.viacesi.fr`, `wifi.viacesi.fr`). Le portail utilisé est celui de la redirection, **à condition** que son hôte soit dans la liste et qu'il soit en HTTPS. Le port est repris de la redirection, puisque TLS vérifie de toute façon l'identité du serveur. Les empreintes épinglées sont stockées par `hôte:port`.
+
+**Conséquences.** Un nouveau portail CESI demande d'ajouter une ligne dans la config. C'est voulu : on ne veut pas faire confiance à « tout ce qui finit par viacesi.fr » sur la seule foi d'une réponse HTTP falsifiable.

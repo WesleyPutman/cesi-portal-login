@@ -92,6 +92,7 @@ class MainWindow(QWidget):
         self.busy = False
         self.paused_reason = ""  # ex. mot de passe refusé : on arrête de réessayer
         self.quitting = False
+        self.last_message = ""
 
         self.setWindowTitle("Portail Wi-Fi CESI")
         self.setMinimumWidth(460)
@@ -201,11 +202,12 @@ class MainWindow(QWidget):
         self.pass_edit.setPlaceholderText("•••••••• (enregistré)" if has else "")
 
     def _refresh_tls_label(self):
-        if self.cfg.pinned_sha256:
-            self.tls_label.setText(
-                "Certificat épinglé (seul ce certificat est accepté) :<br>"
-                f"<code>{tls.pretty_fingerprint(self.cfg.pinned_sha256)}</code>"
+        if self.cfg.pins:
+            lines = "<br>".join(
+                f"{key} : <code>{tls.pretty_fingerprint(fp)[:23]}…</code>"
+                for key, fp in self.cfg.pins.items()
             )
+            self.tls_label.setText(f"Certificats épinglés (seuls ceux-ci sont acceptés) :<br>{lines}")
         else:
             self.tls_label.setText(
                 "Vérification TLS standard (autorité de certification + nom d'hôte). "
@@ -278,43 +280,67 @@ class MainWindow(QWidget):
 
     @Slot()
     def verify_certificate(self):
-        url = self.cfg.portal_url
+        # Portail détecté en dernier ; sinon on essaie tous les portails connus.
+        if self.cfg.last_portal:
+            urls = [self.cfg.last_portal]
+        else:
+            urls = [f"https://{h}:1003" for h in self.cfg.portal_hosts]
 
         def work():
-            if tls.is_publicly_trusted(url):
-                return ("trusted", "")
-            return ("self_signed", tls.fetch_fingerprint(url))
+            results = []
+            for url in urls:
+                try:
+                    if tls.is_publicly_trusted(url):
+                        results.append((url, "trusted", ""))
+                    else:
+                        results.append((url, "self_signed", tls.fetch_fingerprint(url)))
+                except Exception as exc:  # portail injoignable depuis ce réseau
+                    results.append((url, "error", type(exc).__name__))
+            return results
 
-        log.info("Analyse du certificat de %s…", url)
+        log.info("Analyse du certificat de %s…", ", ".join(urls))
         self.pool.start(_Job(work, self._on_certificate))
 
-    def _on_certificate(self, result):
-        if isinstance(result, Exception):
+    def _on_certificate(self, results):
+        if isinstance(results, Exception):
+            results = []
+        reachable = [r for r in results if r[1] != "error"]
+        for url, _, err in (r for r in results if r[1] == "error"):
+            log.info("%s injoignable (%s)", url, err)
+        if not reachable:
             QMessageBox.warning(
                 self,
                 "Portail injoignable",
-                "Impossible de joindre le portail. Es-tu bien connecté au Wi-Fi CESI ?\n\n"
-                f"Détail : {type(result).__name__}",
+                "Impossible de joindre le portail. Es-tu bien connecté au réseau CESI ?",
             )
             return
-        kind, fp = result
+        for url, kind, fp in reachable:
+            self._handle_certificate(url, kind, fp)
+
+    def _handle_certificate(self, url: str, kind: str, fp: str):
+        key = tls.origin_key(url)
+        current = self.cfg.pins.get(key, "")
         if kind == "trusted":
-            self.cfg.pinned_sha256 = ""
+            self.cfg.pins.pop(key, None)
             config.save(self.cfg)
             self._refresh_tls_label()
+            log.info("%s : certificat signé par une autorité reconnue, rien à épingler", key)
             QMessageBox.information(
                 self,
                 "Certificat valide",
-                "Le certificat du portail est signé par une autorité reconnue : "
+                f"Le certificat de {key} est signé par une autorité reconnue : "
                 "la vérification TLS standard suffit, rien à épingler.",
             )
             return
         pretty = tls.pretty_fingerprint(fp)
-        if self.cfg.pinned_sha256 == fp:
-            QMessageBox.information(self, "Certificat inchangé", f"Empreinte déjà épinglée :\n{pretty}")
+        log.info("%s : certificat auto-signé, empreinte %s", key, pretty)
+        if current == fp:
+            QMessageBox.information(
+                self, "Certificat inchangé", f"{key}\nEmpreinte déjà épinglée :\n{pretty}"
+            )
             return
         warning = ""
-        if self.cfg.pinned_sha256:
+        if current:
             warning = (
                 "⚠ ATTENTION : cette empreinte est DIFFÉRENTE de celle déjà épinglée. "
                 "Soit le CESI a changé son certificat, soit quelqu'un intercepte le trafic.\n\n"
@@ -322,7 +348,7 @@ class MainWindow(QWidget):
         answer = QMessageBox.question(
             self,
             "Faire confiance à ce certificat ?",
-            f"{warning}Le portail présente un certificat auto-signé d'empreinte SHA-256 :\n\n"
+            f"{warning}{key} présente un certificat auto-signé d'empreinte SHA-256 :\n\n"
             f"{pretty}\n\n"
             "Compare-la avec celle obtenue par un camarade ou le service informatique "
             "(sur un autre appareil). Si elle est identique, accepte : seul ce "
@@ -331,11 +357,13 @@ class MainWindow(QWidget):
             QMessageBox.No,
         )
         if answer == QMessageBox.Yes:
-            self.cfg.pinned_sha256 = fp
+            self.cfg.pins[key] = fp
             config.save(self.cfg)
             self._refresh_tls_label()
-            log.info("Certificat épinglé : %s", pretty)
+            log.info("%s : certificat épinglé", key)
             self.force_connect()
+        else:
+            log.info("%s : certificat refusé par l'utilisateur", key)
 
     # -- boucle de vérification ----------------------------------------- #
     @Slot()
@@ -360,9 +388,9 @@ class MainWindow(QWidget):
         self.busy = True
 
         def work():
-            session = tls.make_session(cfg.portal_url, cfg.pinned_sha256)
+            session = tls.make_session(cfg.pins)
             try:
-                return portal.login(session, cfg.portal_url, cfg.probe_url, user, pwd)
+                return portal.login(session, cfg.portal_hosts, cfg.probe_url, user, pwd)
             finally:
                 session.close()
 
@@ -374,12 +402,18 @@ class MainWindow(QWidget):
             self._set_status("Erreur inattendue", "error")
             log.info("Erreur : %s", type(result).__name__)
             return
+        if result.portal and result.portal != self.cfg.last_portal:
+            self.cfg.last_portal = result.portal
+            config.save(self.cfg)
+        if result.message != self.last_message:  # journalise chaque changement d'état
+            self.last_message = result.message
+            if result.outcome is not portal.Outcome.ALREADY_ONLINE:
+                log.info(result.message)
         o = portal.Outcome
         if result.outcome is o.ALREADY_ONLINE:
             self._set_status("En ligne", "ok")
         elif result.outcome is o.CONNECTED:
             self._set_status("Connecté au portail CESI", "ok")
-            log.info(result.message)
             self._notify("Portail CESI", "Connexion réussie.")
         elif result.outcome is o.NO_PORTAL:
             self._set_status(result.message, "idle")
@@ -387,20 +421,15 @@ class MainWindow(QWidget):
             # On s'arrête pour ne pas faire verrouiller le compte par des essais répétés.
             self.paused_reason = "Mot de passe refusé — corrige-le puis Enregistrer"
             self._set_status(self.paused_reason, "error")
-            log.info(result.message)
             self._notify("Portail CESI", result.message, QSystemTrayIcon.Warning)
             self.show_window()
         elif result.outcome is o.TLS_ERROR:
             self.paused_reason = "Certificat du portail non vérifié"
             self._set_status(self.paused_reason, "error")
-            log.info(result.message)
-            if not self.cfg.pinned_sha256:
-                log.info("Première utilisation ? Clique sur « Vérifier le certificat du portail ».")
             self._notify("Portail CESI", result.message, QSystemTrayIcon.Critical)
             self.show_window()
         else:
             self._set_status("Échec, nouvel essai bientôt", "wait")
-            log.info(result.message)
 
     # -- fermeture ------------------------------------------------------- #
     def closeEvent(self, event):

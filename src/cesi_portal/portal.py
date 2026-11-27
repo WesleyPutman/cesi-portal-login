@@ -48,6 +48,7 @@ class Status(Enum):
 class ProbeResult:
     status: Status
     magic: str = ""
+    portal: str = ""  # origine du portail détecté, ex. https://wifi.viacesi.fr:1003
     detail: str = ""
 
 
@@ -64,6 +65,7 @@ class Outcome(Enum):
 class LoginResult:
     outcome: Outcome
     message: str
+    portal: str = ""
 
 
 class PortalError(RuntimeError):
@@ -73,7 +75,7 @@ class PortalError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # Sonde
 # --------------------------------------------------------------------------- #
-def probe(session: requests.Session, probe_url: str, portal_url: str) -> ProbeResult:
+def probe(session: requests.Session, probe_url: str, portal_hosts: list[str]) -> ProbeResult:
     try:
         r = session.get(probe_url, timeout=TIMEOUT, allow_redirects=False)
     except requests.RequestException as exc:
@@ -88,14 +90,18 @@ def probe(session: requests.Session, probe_url: str, portal_url: str) -> ProbeRe
         return ProbeResult(Status.UNKNOWN, detail=f"HTTP {r.status_code}, pas de portail FortiGate")
 
     found_origin, magic = m.group(1), m.group(2).lower()
-    if found_origin:
-        expected = host_port(portal_url)
-        parts = urlsplit(found_origin)
-        got = (parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80))
-        if got[0].lower() != expected[0].lower():
-            # Portail FortiGate d'un AUTRE réseau : on n'y envoie pas nos identifiants.
-            return ProbeResult(Status.UNKNOWN, detail=f"portail inattendu : {got[0]}")
-    return ProbeResult(Status.CAPTIVE, magic=magic)
+    allowed = [h.lower() for h in portal_hosts]
+    if not found_origin:
+        # Lien relatif (rare) : on retombe sur le premier portail configuré.
+        return ProbeResult(Status.CAPTIVE, magic=magic, portal=f"https://{allowed[0]}:1003")
+    parts = urlsplit(found_origin)
+    host = (parts.hostname or "").lower()
+    if host not in allowed:
+        # Portail FortiGate d'un AUTRE réseau : on n'y envoie pas nos identifiants.
+        return ProbeResult(Status.UNKNOWN, detail=f"portail inattendu : {host}")
+    if parts.scheme != "https":
+        return ProbeResult(Status.UNKNOWN, detail=f"portail non chiffré refusé : {host}")
+    return ProbeResult(Status.CAPTIVE, magic=magic, portal=f"https://{host}:{parts.port or 443}")
 
 
 # --------------------------------------------------------------------------- #
@@ -186,14 +192,13 @@ def _looks_like_charter(form: Form) -> bool:
 # --------------------------------------------------------------------------- #
 def login(
     session: requests.Session,
-    portal_url: str,
+    portal_hosts: list[str],
     probe_url: str,
     username: str,
     password: str,
     confirm_delay: float = 1.5,
 ) -> LoginResult:
-    portal_url = portal_url.rstrip("/")
-    first = probe(session, probe_url, portal_url)
+    first = probe(session, probe_url, portal_hosts)
     if first.status is Status.ONLINE:
         return LoginResult(Outcome.ALREADY_ONLINE, "Déjà connecté.")
     if first.status is Status.OFFLINE:
@@ -201,8 +206,9 @@ def login(
     if first.status is Status.UNKNOWN:
         return LoginResult(Outcome.NO_PORTAL, f"Portail CESI non détecté ({first.detail}).")
 
-    magic = first.magic
+    magic, portal_url = first.magic, first.portal
     redir = probe_url
+    log.info("Portail détecté : %s", portal_url)
     try:
         # 1. page de charte (arme la session côté FortiGate)
         r = session.get(f"{portal_url}/fgtauth?{magic}", timeout=TIMEOUT)
@@ -247,20 +253,24 @@ def login(
     except requests.exceptions.SSLError:
         return LoginResult(
             Outcome.TLS_ERROR,
-            "Certificat du portail inattendu : connexion coupée AVANT l'envoi du mot de passe. "
-            "Possible interception (ou certificat du portail renouvelé).",
+            f"Certificat de {portal_url} non vérifié : connexion coupée AVANT l'envoi du mot de passe. "
+            "Si c'est la première fois, clique sur « Vérifier le certificat du portail ». Sinon : "
+            "certificat renouvelé ou possible interception.",
+            portal_url,
         )
     except PortalError as exc:
-        return LoginResult(Outcome.ERROR, str(exc))
+        return LoginResult(Outcome.ERROR, str(exc), portal_url)
     except requests.RequestException as exc:
-        return LoginResult(Outcome.ERROR, f"Erreur réseau : {type(exc).__name__}")
+        return LoginResult(Outcome.ERROR, f"Erreur réseau : {type(exc).__name__}", portal_url)
 
     # Le portail renvoie-t-il de nouveau un formulaire de mot de passe ? -> refus.
     if any(_looks_like_login(f) for f in parse_forms(r.text)):
-        return LoginResult(Outcome.AUTH_FAILED, "Identifiant ou mot de passe refusé par le portail.")
+        return LoginResult(
+            Outcome.AUTH_FAILED, "Identifiant ou mot de passe refusé par le portail.", portal_url
+        )
 
     for _ in range(3):
         time.sleep(confirm_delay)
-        if probe(session, probe_url, portal_url).status is Status.ONLINE:
-            return LoginResult(Outcome.CONNECTED, "Connecté au portail CESI.")
-    return LoginResult(Outcome.ERROR, "Identifiants envoyés mais accès Internet non confirmé.")
+        if probe(session, probe_url, portal_hosts).status is Status.ONLINE:
+            return LoginResult(Outcome.CONNECTED, "Connecté au portail CESI.", portal_url)
+    return LoginResult(Outcome.ERROR, "Identifiants envoyés mais accès Internet non confirmé.", portal_url)

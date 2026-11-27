@@ -55,13 +55,13 @@ def test_unknown_ca_is_rejected_without_pin(https_server):
     url, _, received = https_server
     before = len(received)
     with pytest.raises(requests.exceptions.SSLError):
-        tls.make_session(url).post(url + "/", data={"password": "x"}, timeout=5)
+        tls.make_session().post(url + "/", data={"password": "x"}, timeout=5)
     assert len(received) == before  # rien n'est parti
 
 
 def test_correct_pin_is_accepted(https_server):
     url, fp, received = https_server
-    r = tls.make_session(url, fp).post(url + "/", data={"password": "ok"}, timeout=5)
+    r = tls.make_session({tls.origin_key(url): fp}).post(url + "/", data={"password": "ok"}, timeout=5)
     assert r.status_code == 200
     assert received[-1] == b"password=ok"
 
@@ -71,7 +71,7 @@ def test_wrong_pin_is_rejected_before_sending(https_server):
     wrong = ("0" if fp[0] != "0" else "1") + fp[1:]
     before = len(received)
     with pytest.raises(requests.exceptions.SSLError):
-        tls.make_session(url, wrong).post(url + "/", data={"password": "leak"}, timeout=5)
+        tls.make_session({tls.origin_key(url): wrong}).post(url + "/", data={"password": "leak"}, timeout=5)
     assert len(received) == before
 
 

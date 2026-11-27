@@ -12,12 +12,16 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from platformdirs import user_config_dir
 
 APP_NAME = "cesi-portal-login"
 
-DEFAULT_PORTAL_URL = "https://lan.viacesi.fr:1003"
+# Hôtes de portail CESI autorisés à recevoir les identifiants :
+# - lan.viacesi.fr  : réseau filaire (prises murales)
+# - wifi.viacesi.fr : Wi-Fi « CESI Hotspot »
+DEFAULT_PORTAL_HOSTS = ("lan.viacesi.fr", "wifi.viacesi.fr")
 # Endpoint de détection standard : renvoie 204 sans corps quand on est en ligne.
 # Tant qu'on n'est pas authentifié, le FortiGate intercepte la requête HTTP
 # et renvoie à la place une redirection vers .../fgtauth?<magic>.
@@ -27,11 +31,13 @@ DEFAULT_PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
 @dataclass
 class Config:
     username: str = ""
-    portal_url: str = DEFAULT_PORTAL_URL
+    portal_hosts: list[str] = field(default_factory=lambda: list(DEFAULT_PORTAL_HOSTS))
     probe_url: str = DEFAULT_PROBE_URL
-    # Empreinte SHA-256 (hex) du certificat du portail, si celui-ci n'est pas
-    # signé par une autorité reconnue. Vide = vérification TLS classique.
-    pinned_sha256: str = ""
+    # Empreintes SHA-256 épinglées, par "hôte:port", pour les portails dont le
+    # certificat n'est pas signé par une autorité reconnue.
+    pins: dict[str, str] = field(default_factory=dict)
+    # Dernier portail détecté (ex. https://wifi.viacesi.fr:1003)
+    last_portal: str = ""
     check_interval_s: int = 60
     autostart: bool = False
     extra: dict = field(default_factory=dict)
@@ -51,8 +57,17 @@ def load() -> Config:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return Config()
+    # Migration depuis la v0.1.0 (un seul portail, une seule empreinte)
+    old_url, old_pin = data.pop("portal_url", ""), data.pop("pinned_sha256", "")
+    if old_pin and old_url:
+        parts = urlsplit(old_url)
+        data.setdefault("pins", {})[f"{parts.hostname}:{parts.port or 443}"] = old_pin
     known = {k: v for k, v in data.items() if k in Config.__dataclass_fields__}
-    return Config(**known)
+    cfg = Config(**known)
+    for host in DEFAULT_PORTAL_HOSTS:  # nouveaux portails par défaut
+        if host not in cfg.portal_hosts:
+            cfg.portal_hosts.append(host)
+    return cfg
 
 
 def save(cfg: Config) -> None:

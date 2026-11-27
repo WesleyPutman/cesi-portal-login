@@ -74,3 +74,15 @@ def test_linux_autostart(tmp_path, monkeypatch):
     assert autostart.is_enabled()
     autostart.set_enabled(False)
     assert not desktop.exists()
+
+
+def test_config_migration_from_v010(tmp_path, monkeypatch):
+    monkeypatch.setenv("CESI_PORTAL_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text(
+        '{"username": "jean", "portal_url": "https://lan.viacesi.fr:1003", "pinned_sha256": "'
+        + "ab" * 32
+        + '"}'
+    )
+    cfg = config.load()
+    assert cfg.pins == {"lan.viacesi.fr:1003": "ab" * 32}
+    assert "wifi.viacesi.fr" in cfg.portal_hosts

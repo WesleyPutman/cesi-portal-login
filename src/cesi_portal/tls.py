@@ -94,13 +94,20 @@ class PinnedAdapter(HTTPAdapter):
         return super().send(request, **kwargs)
 
 
-def make_session(portal_url: str, pinned_sha256: str = "") -> requests.Session:
+def origin_key(url: str) -> str:
+    """'https://wifi.viacesi.fr:1003/x' -> 'wifi.viacesi.fr:1003' (clé des empreintes)."""
+    host, port = host_port(url)
+    return f"{host.lower()}:{port}"
+
+
+def make_session(pins: dict[str, str] | None = None) -> requests.Session:
+    """Session HTTP ; chaque portail épinglé reçoit son adaptateur dédié."""
     session = requests.Session()
     session.verify = True
     session.headers["User-Agent"] = "cesi-portal-login"
-    if pinned_sha256:
-        host, port = host_port(portal_url)
-        session.mount(f"https://{host}:{port}/", PinnedAdapter(pinned_sha256))
-        if port == 443:
-            session.mount(f"https://{host}/", PinnedAdapter(pinned_sha256))
+    for key, fp in (pins or {}).items():
+        host, _, port = key.rpartition(":")
+        session.mount(f"https://{host}:{port}/", PinnedAdapter(fp))
+        if port == "443":
+            session.mount(f"https://{host}/", PinnedAdapter(fp))
     return session

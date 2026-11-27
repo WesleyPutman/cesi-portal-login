@@ -8,6 +8,8 @@ from cesi_portal import portal
 from cesi_portal.portal import Outcome, Status
 
 PORTAL = "https://lan.viacesi.fr:1003"
+WIFI = "https://wifi.viacesi.fr:1003"
+HOSTS = ["lan.viacesi.fr", "wifi.viacesi.fr"]
 PROBE = "http://connectivitycheck.gstatic.com/generate_204"
 MAGIC = "0a1b2c3d4e5f6a7b"
 
@@ -43,39 +45,54 @@ def no_sleep(monkeypatch):
 @responses.activate
 def test_probe_online(session):
     responses.get(PROBE, status=204)
-    assert portal.probe(session, PROBE, PORTAL).status is Status.ONLINE
+    assert portal.probe(session, PROBE, HOSTS).status is Status.ONLINE
 
 
 @responses.activate
 def test_probe_captive_from_location(session):
     captive(responses)
-    r = portal.probe(session, PROBE, PORTAL)
-    assert r.status is Status.CAPTIVE and r.magic == MAGIC
+    r = portal.probe(session, PROBE, HOSTS)
+    assert r.status is Status.CAPTIVE and r.magic == MAGIC and r.portal == PORTAL
+
+
+@responses.activate
+def test_probe_wifi_portal_detected(session):
+    """Le Wi-Fi « CESI Hotspot » redirige vers wifi.viacesi.fr (constaté le 27/11/2026)."""
+    responses.get(PROBE, status=303, headers={"Location": f"{WIFI}/fgtauth?{MAGIC}"})
+    r = portal.probe(session, PROBE, HOSTS)
+    assert r.status is Status.CAPTIVE and r.portal == WIFI
+
+
+@responses.activate
+def test_probe_http_portal_refused(session):
+    """Un portail CESI en HTTP (mot de passe en clair) est refusé."""
+    responses.get(PROBE, status=303, headers={"Location": f"http://wifi.viacesi.fr:1000/fgtauth?{MAGIC}"})
+    assert portal.probe(session, PROBE, HOSTS).status is Status.UNKNOWN
 
 
 @responses.activate
 def test_probe_captive_from_body(session):
     responses.get(PROBE, status=200, body=f'<script>window.location="{PORTAL}/fgtauth?{MAGIC}"</script>')
-    assert portal.probe(session, PROBE, PORTAL).magic == MAGIC
+    assert portal.probe(session, PROBE, HOSTS).magic == MAGIC
 
 
 @responses.activate
 def test_probe_other_fortigate_is_ignored(session):
     """Un portail FortiGate d'un autre réseau ne doit PAS recevoir nos identifiants."""
     responses.get(PROBE, status=303, headers={"Location": f"https://evil.example:1003/fgtauth?{MAGIC}"})
-    assert portal.probe(session, PROBE, PORTAL).status is Status.UNKNOWN
+    assert portal.probe(session, PROBE, HOSTS).status is Status.UNKNOWN
 
 
 @responses.activate
 def test_probe_offline(session):
     responses.get(PROBE, body=requests.ConnectionError())
-    assert portal.probe(session, PROBE, PORTAL).status is Status.OFFLINE
+    assert portal.probe(session, PROBE, HOSTS).status is Status.OFFLINE
 
 
 @responses.activate
 def test_probe_other_captive_portal(session):
     responses.get(PROBE, status=302, headers={"Location": "http://hotel-wifi.example/login"})
-    assert portal.probe(session, PROBE, PORTAL).status is Status.UNKNOWN
+    assert portal.probe(session, PROBE, HOSTS).status is Status.UNKNOWN
 
 
 # ------------------------------------------------------------------ login -- #
@@ -94,7 +111,7 @@ def test_full_flow_charter_then_login(session):
 
     responses.add_callback(responses.POST, f"{PORTAL}/", callback=fortigate)
 
-    res = portal.login(session, PORTAL, PROBE, "jean.dupont@viacesi.fr", "s3cr3t&=")
+    res = portal.login(session, HOSTS, PROBE, "jean.dupont@viacesi.fr", "s3cr3t&=")
     assert res.outcome is Outcome.CONNECTED
     assert len(calls) == 1
     assert "username=jean.dupont%40viacesi.fr" in calls[0]
@@ -107,14 +124,14 @@ def test_wrong_password_is_reported_not_retried(session):
     captive(responses)
     responses.get(f"{PORTAL}/fgtauth?{MAGIC}", body=LOGIN)
     responses.post(f"{PORTAL}/", body=LOGIN.replace("<form", "<p>Authentication failed</p><form"))
-    res = portal.login(session, PORTAL, PROBE, "u", "bad")
+    res = portal.login(session, HOSTS, PROBE, "u", "bad")
     assert res.outcome is Outcome.AUTH_FAILED
 
 
 @responses.activate
 def test_already_online(session):
     responses.get(PROBE, status=204)
-    assert portal.login(session, PORTAL, PROBE, "u", "p").outcome is Outcome.ALREADY_ONLINE
+    assert portal.login(session, HOSTS, PROBE, "u", "p").outcome is Outcome.ALREADY_ONLINE
 
 
 @responses.activate
@@ -123,7 +140,7 @@ def test_form_action_outside_portal_aborts(session):
     captive(responses)
     evil = LOGIN.replace('action="/"', 'action="https://evil.example/steal"')
     responses.get(f"{PORTAL}/fgtauth?{MAGIC}", body=evil)
-    res = portal.login(session, PORTAL, PROBE, "u", "p")
+    res = portal.login(session, HOSTS, PROBE, "u", "p")
     assert res.outcome is Outcome.ERROR
     assert all("evil.example" not in c.request.url for c in responses.calls)
 
@@ -133,7 +150,7 @@ def test_http_downgrade_action_aborts(session):
     captive(responses)
     downgrade = LOGIN.replace('action="/"', 'action="http://lan.viacesi.fr:1003/"')
     responses.get(f"{PORTAL}/fgtauth?{MAGIC}", body=downgrade)
-    assert portal.login(session, PORTAL, PROBE, "u", "p").outcome is Outcome.ERROR
+    assert portal.login(session, HOSTS, PROBE, "u", "p").outcome is Outcome.ERROR
 
 
 @responses.activate
@@ -143,7 +160,7 @@ def test_fallback_sequence_when_forms_unknown(session):
     responses.post(f"{PORTAL}/", body="ok")
     responses.post(f"{PORTAL}/", body="ok")
     responses.get(PROBE, status=204)
-    res = portal.login(session, PORTAL, PROBE, "u", "p")
+    res = portal.login(session, HOSTS, PROBE, "u", "p")
     assert res.outcome is Outcome.CONNECTED
     posts = [c.request.body for c in responses.calls if c.request.method == "POST"]
     assert "answer=1" in posts[0] and "password=p" in posts[1]
@@ -153,7 +170,7 @@ def test_fallback_sequence_when_forms_unknown(session):
 def test_tls_error_reported(session):
     captive(responses)
     responses.get(f"{PORTAL}/fgtauth?{MAGIC}", body=requests.exceptions.SSLError("bad cert"))
-    assert portal.login(session, PORTAL, PROBE, "u", "p").outcome is Outcome.TLS_ERROR
+    assert portal.login(session, HOSTS, PROBE, "u", "p").outcome is Outcome.TLS_ERROR
 
 
 def test_parse_forms():
@@ -163,3 +180,14 @@ def test_parse_forms():
     assert f.password_field() == "password"
     assert f.username_field() == "username"
     assert f.hidden_values()["magic"] == MAGIC
+
+
+@responses.activate
+def test_full_flow_on_wifi_portal(session):
+    responses.get(PROBE, status=303, headers={"Location": f"{WIFI}/fgtauth?{MAGIC}"})
+    responses.get(f"{WIFI}/fgtauth?{MAGIC}", body=LOGIN)
+    login_post = responses.post(f"{WIFI}/", body="<html>ok</html>")
+    responses.get(PROBE, status=204)
+    res = portal.login(session, HOSTS, PROBE, "u", "p")
+    assert res.outcome is Outcome.CONNECTED and res.portal == WIFI
+    assert login_post.call_count == 1
